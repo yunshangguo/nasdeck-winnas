@@ -21,6 +21,7 @@ const { initAuth } = require('./lib/auth');
 const sysinfo = require('./lib/sysinfo');
 const windows = require('./lib/windows');
 const { initWsl } = require('./lib/wsl');
+const envsetup = require('./lib/envsetup');
 const { initMonitor } = require('./lib/monitor');
 const { initBackups, initAria2, fmt: fmtSize } = require('./lib/extras');
 const { initFiles } = require('./lib/files');
@@ -1174,6 +1175,23 @@ app.post('/api/terminal/exec', async c => {
   auth.setCwd(c.req, r.cwd);
   addLog('INFO', '终端执行: ' + String(c.body.cmd).slice(0, 160), 'terminal');
   c.json(200, { ok: true, out: r.out, cwd: r.cwd, code: r.code });
+});
+
+/* -------------------- WSL / Docker 环境检测与安装（容器工作台） --------------------
+   真实探活 wsl.exe / PowerShell / 2375 / docker.exe；安装走提权脚本（后台任务 + 日志轮询）。 */
+app.get('/api/env/detect', async c => {
+  try { c.json(200, await envsetup.detect(c.query.refresh === '1')); }
+  catch (e) { bad(c, e.message); }
+});
+app.get('/api/env/setup/status', c => {
+  c.json(200, envsetup.status(c.query.since));
+});
+app.post('/api/env/setup', c => {
+  try {
+    const r = envsetup.start(c.body.scope);
+    addLog('INFO', '请求安装 ' + (c.body.scope || 'all') + '：' + (r.ok ? '已启动' : r.error), 'envsetup');
+    r.ok ? ok(c, r) : bad(c, r.error);
+  } catch (e) { bad(c, e.message); }
 });
 
 /* -------------------- WSL 容器引擎（容器工作台） -------------------- */

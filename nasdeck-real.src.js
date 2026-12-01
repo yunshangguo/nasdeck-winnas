@@ -233,6 +233,14 @@
       const [ka, snap] = await Promise.all([NasDeck.get('/api/wsl/keepalive'), NasDeck.get('/api/wsl/snapshot')]);
       NasDeck.fill(CONTAINERS, snap.containers || []);
       dkrSet({ ka: ka, wsl: snap, msg: silent ? DKR.msg : ka.message, busy: !!ka.busy });
+      /* v17：容器页首次进入静默拉取一次环境检测（60 秒节流），不弹提示 */
+      if (!NasDeck.envDetectAt || Date.now() - NasDeck.envDetectAt > 60000) {
+        NasDeck.envDetectAt = Date.now();
+        NasDeck.get('/api/env/detect').then(function (r) {
+          NasDeck.envDetect = r;
+          try { if (W('container')) rerender('container'); } catch (e) {}
+        }).catch(function () {});
+      }
       return ka;
     } catch (e) { if (!silent) toast('状态读取失败', e.message, 'err'); return null; }
   }
@@ -896,9 +904,45 @@
         RE(t[1]) + (n >= 0 ? ' (' + n + ')' : '') + '</button>';
     }).join('') + '</div>';
 
+    /* v17 运行环境检测卡：真实探活 WSL / Docker；缺失时可一键安装。
+       数据由 ACT['env-detect'] 拉取后放在 NasDeck.envDetect，不阻塞页面渲染。 */
+    var envCard = (function () {
+      var ed = NasDeck.envDetect || null;
+      var dot = function (ok, warn) {
+        return '<span class="badge ' + (ok ? 'ok' : (warn ? 'warn' : '')) + '"><i></i>' +
+          (ok ? '已就绪' : (warn ? '待处理' : 'N/A')) + '</span>';
+      };
+      var wslOk = !!(ed && ed.wsl && ed.wsl.installed);
+      var dockOk = !!(ed && ed.docker && ed.docker.engineUp);
+      var rows = ed && ed.checks ? ed.checks.map(function (x) {
+        var good = x.status === 'ok', miss = x.status === 'missing';
+        return RROW([RE(x.label), dot(good, miss), RE(RNA(x.detail))]);
+      }).join('') : '';
+      var tbl = rows ? RTBL(['检测项', '状态', '实测详情'], rows)
+        : '<p class="desc">尚未检测，点「立即检测」读取本机 WSL / Docker 真实状态。</p>';
+      var busy = !!(NasDeck.envBusy);
+      var log = NasDeck.envLog ? ('<pre class="mono" style="max-height:150px;overflow:auto;background:var(--bg2,#0f1722);' +
+        'padding:8px;border-radius:6px;font-size:11px;white-space:pre-wrap">' + RE(NasDeck.envLog.slice(-2500)) + '</pre>') : '';
+      var btns = '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' +
+        RBT('env-detect', busy ? '检测中…' : '立即检测', '', '', 'activity') +
+        RBT('env-install', busy ? '安装中…' : '一键安装 / 修复环境', 'data-scope="all"', 'primary', 'download') +
+        RBT('env-install', '仅安装 WSL', 'data-scope="wsl"', '', 'box') +
+        RBT('env-install', '仅安装 Docker', 'data-scope="docker"', '', 'activity') +
+        (dockOk ? '' : RBT('dkr-start', '安装后启动引擎', '', '', 'play')) + '</div>';
+      return '<div class="card" style="margin-bottom:12px">' +
+        secTitle('运行环境检测（WSL / Docker）') +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
+        dot(wslOk, !wslOk) + '<span style="font-size:11px">WSL：' + RE(RNA(ed && ed.wsl && ed.wsl.detail)) + '</span>' +
+        dot(dockOk, !dockOk) + '<span style="font-size:11px">Docker：' + RE(RNA(ed && ed.docker && ed.docker.detail)) + '</span></div>' +
+        (ed ? '<p class="desc" style="margin:0 0 6px">实测耗时 ' + RE(ed.elapsedMs) + ' ms · 缺失 ' + RE(ed.missing) +
+          ' 项 · 安装脚本 ' + RE(ed.installer && ed.installer.available ? '已就绪' : '未找到') + '</p>' : '') +
+        tbl + btns + log + '</div>';
+    })();
+
     var body = '';
     if (tab === 'overview') {
-      var info = '<div class="grid g2" style="margin-bottom:12px">' +
+      body = envCard +
+        '<div class="grid g2" style="margin-bottom:12px">' +
         kvRow('Engine 端点', RE(ep.socket ? ('命名管道 ' + ep.socket) : ((ep.host || '127.0.0.1') + ':' + (ep.port || 2375)))) +
         kvRow('Engine 版本', RE(RNA(w.version || ka.version))) +
         kvRow('内核', RE(RNA(w.kernel))) +
@@ -912,7 +956,14 @@
         RBT('dkr-keepoff', '关闭保活', '', '', 'x') +
         RBT('dkr-refresh', '刷新容器 / 镜像', '', '', 'refresh') +
         RBT('dkr-discover', '重新探测端点', '', '', 'activity') + '</div>';
-      body = '<div class="card" style="margin-bottom:12px">' + secTitle('引擎与 WSL 控制') + info +
+      body += '<div class="card" style="margin-bottom:12px">' + secTitle('引擎与 WSL 控制') +
+        '<div class="grid g2" style="margin-bottom:12px">' +
+        kvRow('Engine 端点', RE(ep.socket ? ('命名管道 ' + ep.socket) : ((ep.host || '127.0.0.1') + ':' + (ep.port || 2375)))) +
+        kvRow('Engine 版本', RE(RNA(w.version || ka.version))) +
+        kvRow('内核', RE(RNA(w.kernel))) +
+        kvRow('WSL 会话', RE(ka.on ? ('常驻 PID ' + RNA(ka.pid)) : '未保活（空闲后 WSL 会休眠）')) +
+        kvRow('看门狗', RE(ka.on ? '每 20 秒探测，掉线自动拉起 dockerd' : 'N/A')) +
+        kvRow('最近动作', RE(RNA(ka.lastAction))) + '</div>' +
         '<p class="desc">所有按钮调用本机后端的 <span class="mono">/api/wsl/*</span>，在 WSL 发行版内真实执行 ' +
         '<span class="mono">systemctl / dockerd / docker</span>；容器与镜像来自 Docker Engine REST API，' +
         '读不到就显示 N/A，绝不编造。</p>' + btns + '</div>' +
@@ -1187,6 +1238,54 @@ rerender('network'); toast('网卡状态已刷新（真实数据）', '', 'ok');
         if (W('container')) rerender('container');
       } catch (e) {}
     }
+    /* v17 运行环境检测 / 安装：全部走 /api/env/*，真实探活 + 提权安装。 */
+    ACT['env-detect'] = async function () {
+      NasDeck.envBusy = true;
+      try { rerender('container'); } catch (e) {}
+      try {
+        var r = await NasDeck.get('/api/env/detect?refresh=1');
+        NasDeck.envDetect = r;
+        toast(r.ready ? 'WSL 与 Docker 均已就绪' : ('检测到 ' + r.missing + ' 项待处理'),
+          r.ready ? '环境完整' : '可点「一键安装 / 修复环境」', r.ready ? 'ok' : 'warn');
+      } catch (e) { toast('检测失败', e.message, 'err'); }
+      NasDeck.envBusy = false;
+      try { rerender('container'); } catch (e) {}
+    };
+    ACT['env-install'] = function (e, d) {
+      var scope = (d && d.scope) || 'all';
+      var label = scope === 'wsl' ? 'WSL' : (scope === 'docker' ? 'Docker' : 'WSL + Docker');
+      NasDeck.envBusy = true; NasDeck.envLog = '';
+      try { rerender('container'); } catch (er) {}
+      toast('正在请求管理员权限', '将安装/修复 ' + label + '，请留意 UAC 弹窗', 'info');
+      NasDeck.post('/api/env/setup', { scope: scope }).then(function (r) {
+        if (!r.ok) throw new Error(r.error || '启动失败');
+        NasDeck.envLog = '已提交安装任务（' + label + '），正在等待日志…\n';
+        var offset = 0, ticks = 0;
+        var poll = setInterval(function () {
+          ticks++;
+          NasDeck.get('/api/env/setup/status?since=' + offset).then(function (s) {
+            offset = s.offset || offset;
+            if (s.log) { NasDeck.envLog = (NasDeck.envLog || '') + s.log; try { rerender('container'); } catch (er) {} }
+            if (s.status && s.status !== 'running') {
+              clearInterval(poll); NasDeck.envBusy = false;
+              toast(s.status === 'done' ? '安装完成' : (s.status === 'reboot' ? '安装完成，需重启' : '安装结束'),
+                s.message || s.status, s.status === 'done' || s.status === 'reboot' ? 'ok' : 'warn');
+              ACT['env-detect']();
+              try { rerender('container'); } catch (er) {}
+            } else if (ticks > 2700) {
+              clearInterval(poll); NasDeck.envBusy = false;
+              toast('安装状态轮询超时', '请查看日志文件', 'warn');
+              try { rerender('container'); } catch (er) {}
+            }
+          }).catch(function () {});
+        }, 1000);
+        try { rerender('container'); } catch (er) {}
+      }).catch(function (err) {
+        NasDeck.envBusy = false;
+        toast('安装启动失败', err.message, 'err');
+        try { rerender('container'); } catch (er) {}
+      });
+    };
     ACT['wsl-discover'] = async function () {
       try {
         var d = await NasDeck.get('/api/wsl/discover');
